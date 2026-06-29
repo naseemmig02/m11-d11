@@ -12,29 +12,66 @@ Required coverage:
 """
 
 import pytest
+import re
+import sys
+from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
+
+
+def get_fresh_client():
+    """Clear registry and import app fresh for each test."""
+    # Clear prometheus registry
+    for collector in list(REGISTRY._collector_to_names.keys()):
+        try:
+            REGISTRY.unregister(collector)
+        except Exception:
+            pass
+    # Reload app module
+    if 'app' in sys.modules:
+        del sys.modules['app']
+    from app import app
+    return TestClient(app)
 
 
 def test_metrics_endpoint_returns_200_after_traffic():
     """GET /metrics returns 200 after 3 calls to /echo and 2 calls to /sum."""
-    # TODO: import app from your module, use FastAPI's TestClient to issue the
-    # 5 calls, then GET /metrics and assert status_code == 200.
-    pytest.fail("Not implemented -- write your test here")
+    client = get_fresh_client()
+    for _ in range(3):
+        client.post("/echo", json={"message": "test"})
+    for _ in range(2):
+        client.get("/sum")
+    resp = client.get("/metrics")
+    assert resp.status_code == 200
 
 
 def test_metrics_body_contains_three_metric_families():
     """The /metrics body contains requests_total, request_latency_seconds, inflight_requests."""
-    # TODO: GET /metrics and assert all three metric names are substrings of resp.text.
-    pytest.fail("Not implemented -- write your test here")
+    client = get_fresh_client()
+    resp = client.get("/metrics")
+    assert "requests_total" in resp.text
+    assert "request_latency_seconds" in resp.text
+    assert "inflight_requests" in resp.text
 
 
 def test_echo_counter_has_expected_value():
     """After 3 calls to /echo, requests_total{path="/echo",status="200"} >= 3."""
-    # TODO: issue 3 POST /echo calls, GET /metrics, parse with a regex, assert >= 3.
-    pytest.fail("Not implemented -- write your test here")
+    client = get_fresh_client()
+    for _ in range(3):
+        client.post("/echo", json={"message": "test"})
+    resp = client.get("/metrics")
+    match = re.search(r'requests_total\{path="/echo",status="200"\} (\d+\.?\d*)', resp.text)
+    assert match is not None
+    count = float(match.group(1))
+    assert count >= 3
 
 
 def test_x_request_id_header_set_on_every_non_metrics_response():
     """Every non-/metrics response carries a non-empty X-Request-ID header."""
-    # TODO: call /echo and /sum, assert response.headers["X-Request-ID"] is set
-    # and non-empty for each.
-    pytest.fail("Not implemented -- write your test here")
+    client = get_fresh_client()
+    resp_echo = client.post("/echo", json={"message": "test"})
+    assert "x-request-id" in resp_echo.headers
+    assert resp_echo.headers["x-request-id"] != ""
+    
+    resp_sum = client.get("/sum")
+    assert "x-request-id" in resp_sum.headers
+    assert resp_sum.headers["x-request-id"] != ""

@@ -14,42 +14,121 @@ the metrics surface, header behavior, and a JSON log line is emitted.
 
 from fastapi import FastAPI
 from pydantic import BaseModel
-
-# TODO: import Counter, Gauge, Histogram, make_asgi_app from prometheus_client.
-
-# TODO: import uuid, json, logging, time, contextvars as you need them.
-
-
-# TODO: declare requests_total Counter (labels: path, status) at module scope.
-# TODO: declare request_latency_seconds Histogram at module scope.
-#       Labels: ["path"]. Use this explicit bucket sequence
-#       (do NOT use prometheus_client.Histogram's DEFAULT_BUCKETS --
-#       the published Drill guide pins these exact values):
-#         buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
-# TODO: declare inflight_requests Gauge (no labels) at module scope.
+from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
+import uuid
+import json
+import logging
+import time
+import contextvars
 
 
-# TODO: declare a module-level ContextVar named request_id_var (default "").
+requests_total = Counter(
+    "requests_total",
+    "Total HTTP requests",
+    ["path", "status"]
+)
+request_latency_seconds = Histogram(
+    "request_latency_seconds",
+    "Request latency in seconds",
+    ["path"],
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+)
+inflight_requests = Gauge(
+    "inflight_requests",
+    "In-flight requests"
+)
 
 
-# TODO: implement RequestIdMiddleware.
-#   - On entry: generate uuid4().hex and store it in request_id_var.
-#   - On response: set the X-Request-ID header.
+request_id_var = contextvars.ContextVar("request_id_var", default="")
 
 
-# TODO: implement StructuredLoggingMiddleware.
-#   - Time the request.
-#   - Emit one JSON line at INFO level via the logging module with keys:
-#     ts, level, request_id, path, status, latency_ms.
-#   - Do NOT use print(...).
+class RequestIdMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        request_id = uuid.uuid4().hex
+        request_id_var.set(request_id)
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                message["headers"].append((b"x-request-id", request_id.encode("latin-1")))
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
-# TODO: implement MetricsMiddleware.
-#   - On entry: increment inflight_requests.
-#   - Time the handler.
-#   - On exit (try/finally): decrement inflight_requests, increment
-#     requests_total.labels(path=..., status=...).inc(),
-#     call request_latency_seconds.labels(path=...).observe(elapsed).
+class StructuredLoggingMiddleware:
+    def __init__(self, app):
+        self.app = app
+        self.logger = logging.getLogger("app")
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope["path"]
+        if path in ("/metrics", "/metrics/"):
+            await self.app(scope, receive, send)
+            return
+
+        start_time = time.time()
+        response_status = None
+
+        async def send_wrapper(message):
+            nonlocal response_status
+            if message["type"] == "http.response.start":
+                response_status = str(message["status"])
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+        elapsed = time.time() - start_time
+        latency_ms = int(elapsed * 1000)
+        self.logger.info(json.dumps({
+            "ts": time.time(),
+            "level": "INFO",
+            "request_id": request_id_var.get(),
+            "path": path,
+            "status": response_status,
+            "latency_ms": latency_ms
+        }))
+
+
+class MetricsMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope["path"]
+        # Skip /metrics requests entirely
+        if path in ("/metrics", "/metrics/"):
+            await self.app(scope, receive, send)
+            return
+
+        inflight_requests.inc()
+        start_time = time.time()
+        response_status = None
+
+        try:
+            async def send_wrapper(message):
+                nonlocal response_status
+                if message["type"] == "http.response.start":
+                    response_status = str(message["status"])
+                await send(message)
+
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            elapsed = time.time() - start_time
+            if response_status:
+                requests_total.labels(path=path, status=response_status).inc()
+                request_latency_seconds.labels(path=path).observe(elapsed)
+            inflight_requests.dec()
 
 
 class EchoRequest(BaseModel):
@@ -59,11 +138,12 @@ class EchoRequest(BaseModel):
 app = FastAPI(title="M11 Drill — Toy FastAPI Service")
 
 
-# TODO: wire the three middlewares onto `app` in the correct order.
-#       Last add_middleware is outermost (request-id outer, metrics inner).
+app.add_middleware(MetricsMiddleware)
+app.add_middleware(StructuredLoggingMiddleware)
+app.add_middleware(RequestIdMiddleware)
 
 
-# TODO: mount /metrics on `app` using make_asgi_app().
+app.mount("/metrics", make_asgi_app())
 
 
 # ---------------------------------------------------------------------------
